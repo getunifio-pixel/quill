@@ -19,9 +19,18 @@ actor TranscriptionCoordinator {
     private var engine: TranscriptionEngine?
     private var lastFailure: String?
     private var statusHandler: (@Sendable (Status) -> Void)?
+    private var completionHandler: (@Sendable (URL) -> Void)?
 
     func setStatusHandler(_ handler: @escaping @Sendable (Status) -> Void) {
         statusHandler = handler
+    }
+
+    /// Called with the session folder once its transcript — and summary, if
+    /// one was configured — are on disk. Kept separate from `Status`, which
+    /// drives the menu bar label: this is a side effect per session, not a
+    /// state the UI sits in.
+    func setCompletionHandler(_ handler: @escaping @Sendable (URL) -> Void) {
+        completionHandler = handler
     }
 
     /// Queue a finished session. With transcription disabled in config, the
@@ -78,6 +87,7 @@ actor TranscriptionCoordinator {
             do {
                 try await transcribe(dir)
                 notifyUser(title: "quill — transcript ready", body: dir.lastPathComponent)
+                completionHandler?(dir)
                 runHook(for: dir)
             } catch {
                 log(dir, "transcription failed: \(error)")
@@ -138,6 +148,23 @@ actor TranscriptionCoordinator {
         )
         try transcript.write(to: dir)
         log(dir, "done — \(merged.count) segments")
+
+        await summarize(transcript, in: dir)
+    }
+
+    /// Best-effort summary pass. Deliberately not `throws`: the transcript is
+    /// already on disk and is the part you can't reconstruct, so a network
+    /// blip or an expired key must not mark the session as failed or block
+    /// the on_stop hook behind it.
+    private func summarize(_ transcript: Transcript, in dir: URL) async {
+        guard Config.summaryEnabled(), Summarizer.isConfigured else { return }
+        log(dir, "summarizing (\(Config.summaryModel()))")
+        do {
+            try await Summarizer.summarize(transcript, in: dir)
+            log(dir, "summary written")
+        } catch {
+            log(dir, "summary failed: \(error)")
+        }
     }
 
     private func preparedEngine() async throws -> TranscriptionEngine {
@@ -230,8 +257,9 @@ private struct SessionMeta {
 }
 
 /// Canonical transcript. Property names are the JSON schema — this struct
-/// exists to be serialized.
-private struct Transcript: Codable {
+/// exists to be serialized. Internal rather than private so the summarizer can
+/// read a finished transcript without re-parsing it off disk.
+struct Transcript: Codable {
     struct Segment: Codable {
         let speaker: String
         let start_ms: Int
