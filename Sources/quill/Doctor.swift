@@ -19,6 +19,7 @@ enum DoctorReport {
         [
             checkMicrophone(),
             checkSystemAudio(),
+            checkScreenCapture(),
             checkRecordingsRoot(recordingsRoot),
             checkTranscription(),
         ]
@@ -53,6 +54,26 @@ enum DoctorReport {
             name: "system audio",
             status: .warn("state unknowable until first use — will prompt on first recording"),
             remediation: "if recordings come out silent: System Settings → Privacy & Security → Screen & System Audio Recording"
+        )
+    }
+
+    /// Unlike system audio, screen capture *can* be queried without side
+    /// effects — `CGPreflightScreenCaptureAccess` reports the current grant
+    /// without prompting. Worth surfacing, because a denied grant is otherwise
+    /// invisible until you finish a meeting and find the video missing.
+    static func checkScreenCapture() -> Check {
+        guard Config.screenEnabled() else {
+            return Check(name: "screen capture", status: .ok, remediation: nil)
+        }
+        if CGPreflightScreenCaptureAccess() {
+            return Check(name: "screen capture", status: .ok, remediation: nil)
+        }
+        return Check(
+            name: "screen capture",
+            status: .warn("not granted — meetings will record audio only"),
+            remediation: "run `quill grant-screen` to ask for it, "
+                + "or add .build/release/quill under System Settings → Privacy & "
+                + "Security → Screen & System Audio Recording"
         )
     }
 

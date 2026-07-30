@@ -8,6 +8,10 @@ final class RecordingSession {
     let dir: URL
     let startedAt = Date()
 
+    /// Resolved at construction, before anything has a chance to change focus —
+    /// the meeting window is whatever was in front when you hit record.
+    let title = MeetingTitle.resolve()
+
     private let mic = MicRecorder()
     private let system = SystemAudioRecorder()
     private let screen = ScreenRecorder()
@@ -84,6 +88,7 @@ final class RecordingSession {
         }
 
         let meta: [String: Any] = [
+            "title": title,
             "started": iso.string(from: startedAt),
             "ended": iso.string(from: ended),
             "duration_seconds": Int(ended.timeIntervalSince(startedAt)),

@@ -149,7 +149,24 @@ actor TranscriptionCoordinator {
         try transcript.write(to: dir)
         log(dir, "done — \(merged.count) segments")
 
+        await attachAudioToVideo(dir)
         await summarize(transcript, in: dir)
+    }
+
+    /// Fold the audio into screen.mp4 so the video plays with sound. Runs after
+    /// transcription because transcription wants the clean, separate tracks —
+    /// and like the summary, a failure here is logged rather than fatal: the
+    /// silent video and the two .caf files are all still on disk.
+    private func attachAudioToVideo(_ dir: URL) async {
+        guard FileManager.default.fileExists(
+            atPath: dir.appendingPathComponent("screen.mp4").path
+        ) else { return }
+        do {
+            try await Muxer.attachAudio(in: dir)
+            log(dir, "audio attached to screen.mp4")
+        } catch {
+            log(dir, "attaching audio failed: \(error)")
+        }
     }
 
     /// Best-effort summary pass. Deliberately not `throws`: the transcript is

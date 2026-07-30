@@ -22,6 +22,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     var recentSessions: (() -> [URL])?
     var onOpenSession: ((URL) -> Void)?
 
+    /// Capture-target picker. The candidate list is refreshed in the background
+    /// each time the menu opens, so it reflects what's actually on screen.
+    var onPickTarget: ((CaptureTarget) -> Void)?
+    private let captureItem: NSMenuItem
+    private let captureMenu = NSMenu()
+    private var candidates: [CaptureCandidate] = []
+
     /// How many past meetings to list. Long enough to cover "the one from this
     /// morning", short enough that the menu stays a menu.
     private static let recentLimit = 8
@@ -44,6 +51,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             action: #selector(toggleClicked),
             keyEquivalent: "r"
         )
+
+        captureItem = NSMenuItem(title: "Record", action: nil, keyEquivalent: "")
 
         recentHeader = NSMenuItem(title: "Recent meetings", action: nil, keyEquivalent: "")
         recentHeader.isEnabled = false
@@ -68,6 +77,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(transcriptionLabel)
         menu.addItem(.separator())
         menu.addItem(toggleItem)
+        captureItem.submenu = captureMenu
+        menu.addItem(captureItem)
         menu.addItem(openFolder)
         menu.addItem(.separator())
         menu.addItem(recentHeader)
@@ -110,7 +121,67 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     // MARK: - Recent meetings
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
         rebuildRecents()
+        rebuildCaptureMenu()
+        // Enumerating windows is an async ScreenCaptureKit call, so it can't
+        // finish inside this callback — refresh the cache for the next open.
+        CaptureSources.candidates { list in
+            Task { @MainActor [weak self] in
+                guard let self, self.candidates != list else { return }
+                self.candidates = list
+                self.rebuildCaptureMenu()
+            }
+        }
+    }
+
+    /// "Record ▸ Entire screen / <app>". The current choice is checked, and the
+    /// parent item shows it inline so you can see what you're about to capture
+    /// without opening the submenu.
+    private func rebuildCaptureMenu() {
+        let current = CaptureTarget.load()
+        captureItem.title = "Record: \(current.label)"
+        captureMenu.removeAllItems()
+
+        let whole = NSMenuItem(title: "Entire screen", action: #selector(pickTarget(_:)), keyEquivalent: "")
+        whole.target = self
+        whole.state = current == .display ? .on : .off
+        captureMenu.addItem(whole)
+
+        // A saved app that isn't running right now would otherwise vanish from
+        // the menu, leaving no way to see or change what's selected.
+        var list = candidates
+        if case .application(let bundleID, let name) = current,
+           !list.contains(where: { $0.bundleID == bundleID }) {
+            list.insert(CaptureCandidate(bundleID: bundleID, name: name), at: 0)
+        }
+        guard !list.isEmpty else { return }
+        captureMenu.addItem(.separator())
+
+        for candidate in list {
+            let item = NSMenuItem(
+                title: candidate.name,
+                action: #selector(pickTarget(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = candidate
+            item.state = current == .application(bundleID: candidate.bundleID, name: candidate.name)
+                ? .on : .off
+            captureMenu.addItem(item)
+        }
+    }
+
+    @objc private func pickTarget(_ sender: NSMenuItem) {
+        let target: CaptureTarget
+        if let candidate = sender.representedObject as? CaptureCandidate {
+            target = .application(bundleID: candidate.bundleID, name: candidate.name)
+        } else {
+            target = .display
+        }
+        CaptureTarget.save(target)
+        rebuildCaptureMenu()
+        onPickTarget?(target)
     }
 
     private func rebuildRecents() {
@@ -143,8 +214,17 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     /// human recognizes; fall back to the raw name if it doesn't parse.
     private static func label(for dir: URL) -> String {
         let name = dir.lastPathComponent
-        guard let date = folderParser.date(from: name) else { return name }
-        return displayFormat.string(from: date)
+        let when = folderParser.date(from: name).map { displayFormat.string(from: $0) } ?? name
+        guard let title = title(in: dir), title != "Miscellaneous" else { return when }
+        return "\(title) — \(when)"
+    }
+
+    private static func title(in dir: URL) -> String? {
+        guard
+            let data = try? Data(contentsOf: dir.appendingPathComponent("meta.json")),
+            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        return json["title"] as? String
     }
 
     private static let folderParser: DateFormatter = {

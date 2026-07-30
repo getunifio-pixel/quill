@@ -9,7 +9,8 @@ struct Quill: ParsableCommand {
         abstract: "Local meeting recorder + transcriber. Records mic and system audio as two tracks, then transcribes on-device.",
         subcommands: [
             Run.self, Start.self, Stop.self, StatusCommand.self,
-            Record.self, Summarize.self, Doctor.self, Install.self,
+            Record.self, Summarize.self, Remux.self,
+            Doctor.self, GrantScreen.self, Install.self,
         ],
         defaultSubcommand: Run.self
     )
@@ -64,11 +65,19 @@ struct Start: ParsableCommand {
         abstract: "Tell the running daemon to start recording."
     )
 
+    @Option(name: .long, help: "Name this meeting (e.g. the calendar event title).")
+    var title: String?
+
     func run() throws {
         let state = try DaemonControl.liveState()
         guard !state.recording else {
             print("already recording")
             return
+        }
+        // Written before the signal so the daemon sees it when it builds the
+        // session — afterwards would be a race it would usually lose.
+        if let title, !title.isEmpty {
+            try MeetingTitle.writePending(title)
         }
         try DaemonControl.signal(SIGUSR1, to: state)
         print("recording started")
@@ -154,6 +163,82 @@ struct Summarize: ParsableCommand {
         FileHandle.standardError.write(Data(
             "summary → \(dir.appendingPathComponent("summary.md").path)\n".utf8
         ))
+    }
+}
+
+/// Ask macOS for screen-recording permission, and say plainly what happened.
+///
+/// Exists because the failure mode is otherwise invisible: without the grant a
+/// meeting records audio and silently no video, and the settings pane lists
+/// bare executables in a way that's hard to match up with anything.
+struct GrantScreen: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "grant-screen",
+        abstract: "Request screen-recording permission (or say why it can't be requested)."
+    )
+
+    func run() throws {
+        if CGPreflightScreenCaptureAccess() {
+            print("screen recording: already granted ✓")
+            return
+        }
+        print("screen recording: not granted — asking macOS now…")
+        // Returns true only if the grant is already in place; a fresh prompt
+        // returns false and the grant lands after the user acts on it.
+        if CGRequestScreenCaptureAccess() {
+            print("granted ✓")
+            return
+        }
+        print("""
+
+            If a permission dialog appeared, click "Open System Settings" and \
+            turn quill on.
+
+            If NOTHING appeared, macOS is remembering an older answer. Open:
+              System Settings → Privacy & Security → Screen & System Audio Recording
+            Remove any existing "quill" entry with the − button, then add this \
+            file with +:
+              \(Bundle.main.executableURL?.path ?? "~/code/quill/.build/release/quill")
+
+            Then restart the daemon:
+              launchctl kickstart -k gui/$(id -u)/com.digimata.quill
+            """)
+    }
+}
+
+/// Fold the audio into a session's screen.mp4 after the fact — for sessions
+/// recorded before this existed, or when the automatic pass failed.
+struct Remux: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "remux",
+        abstract: "Attach the session's audio to its screen.mp4 so it plays with sound."
+    )
+
+    @Argument(help: "Session folder (the one holding screen.mp4).")
+    var directory: String
+
+    func run() throws {
+        let dir = URL(
+            fileURLWithPath: (directory as NSString).expandingTildeInPath,
+            isDirectory: true
+        )
+        let result = Box<Result<Void, Error>>()
+        let done = DispatchSemaphore(value: 0)
+        Task {
+            do {
+                try await Muxer.attachAudio(in: dir)
+                result.value = .success(())
+            } catch {
+                result.value = .failure(error)
+            }
+            done.signal()
+        }
+        done.wait()
+
+        if case .failure(let error) = result.value {
+            throw CleanExit.message("remux failed: \(error)")
+        }
+        print("audio attached → \(dir.appendingPathComponent("screen.mp4").path)")
     }
 }
 

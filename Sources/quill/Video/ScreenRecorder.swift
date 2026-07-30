@@ -63,6 +63,20 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
     private var wantsRecording = false
     private var _firstBufferAt: Date?
 
+    /// The last frame we wrote, replayed while the screen sits still.
+    ///
+    /// ScreenCaptureKit only reports a `.complete` frame when pixels actually
+    /// changed, so a static screen produces no frames at all and the video
+    /// track simply ends — a 40-minute meeting on one slide yields a video a
+    /// few seconds long. That breaks seeking from the transcript and makes the
+    /// video disagree with the audio about how long the meeting was. Re-writing
+    /// the last frame keeps the timeline honest; in HEVC a repeated frame costs
+    /// almost nothing.
+    private var lastFrame: CMSampleBuffer?
+    private var lastAppendHostTime: CFTimeInterval = 0
+    private var keepAlive: DispatchSourceTimer?
+    private static let idleGap: CFTimeInterval = 1.0
+
     private(set) var isRecording = false
 
     /// Wall-clock time of the first captured frame — the track's true start,
@@ -149,7 +163,7 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
 
         try makeWriter(url: url, width: width, height: height)
 
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let filter = try contentFilter(for: display)
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
@@ -188,6 +202,12 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
     }
 
     private func endCapture() {
+        keepAlive?.cancel()
+        keepAlive = nil
+        lock.lock()
+        lastFrame = nil
+        lock.unlock()
+
         if let stream {
             let sem = DispatchSemaphore(value: 0)
             stream.stopCapture { _ in sem.signal() }
@@ -219,6 +239,48 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
     }
 
     // MARK: -
+
+    /// Whole display, or just one app's windows.
+    ///
+    /// If the chosen app has nothing on screen, fall back to the display rather
+    /// than failing: a recording of the wrong thing is recoverable, a meeting
+    /// with no video at all is not.
+    private func contentFilter(for display: SCDisplay) throws -> SCContentFilter {
+        guard case .application(let bundleID, let name) = CaptureTarget.load() else {
+            return SCContentFilter(display: display, excludingWindows: [])
+        }
+        let content = try shareableContent()
+        guard let app = content.applications.first(where: { $0.bundleIdentifier == bundleID }),
+              content.windows.contains(where: { $0.owningApplication?.bundleIdentifier == bundleID })
+        else {
+            FileHandle.standardError.write(Data(
+                "warning: \(name) has no window on screen — recording the whole display\n".utf8
+            ))
+            return SCContentFilter(display: display, excludingWindows: [])
+        }
+        return SCContentFilter(display: display, including: [app], exceptingWindows: [])
+    }
+
+    private func shareableContent() throws -> SCShareableContent {
+        let result = Box<Result<SCShareableContent, Error>>()
+        let sem = DispatchSemaphore(value: 0)
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) {
+            content, error in
+            if let content {
+                result.value = .success(content)
+            } else {
+                result.value = .failure(error ?? RecorderError.noDisplay)
+            }
+            sem.signal()
+        }
+        guard sem.wait(timeout: .now() + 10) == .success, let value = result.value else {
+            throw RecorderError.noDisplay
+        }
+        switch value {
+        case .failure(let error): throw RecorderError.captureUnavailable(error)
+        case .success(let content): return content
+        }
+    }
 
     private func mainDisplay() throws -> SCDisplay {
         let result = Box<Result<SCShareableContent, Error>>()
@@ -350,13 +412,61 @@ extension ScreenRecorder: SCStreamOutput {
             writer.startSession(atSourceTime: sampleBuffer.presentationTimeStamp)
             sessionStarted = true
             _firstBufferAt = Date()
+            startKeepAlive()
         }
         let ready = input.isReadyForMoreMediaData
+        lastFrame = sampleBuffer
+        lastAppendHostTime = CACurrentMediaTime()
         lock.unlock()
 
         // Dropping a frame the encoder isn't ready for is correct here: this
         // is a screen recording, not a source of truth we can stall for.
         if ready { input.append(sampleBuffer) }
+    }
+
+    /// While the screen is static, re-append the last frame about once a second
+    /// so the video keeps pace with the meeting.
+    private func startKeepAlive() {
+        guard keepAlive == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + Self.idleGap, repeating: Self.idleGap)
+        timer.setEventHandler { [weak self] in self?.writeIdleFrame() }
+        keepAlive = timer
+        timer.resume()
+    }
+
+    private func writeIdleFrame() {
+        lock.lock()
+        guard
+            wantsRecording,
+            let input,
+            let writer, writer.status == .writing,
+            let frame = lastFrame,
+            CACurrentMediaTime() - lastAppendHostTime >= Self.idleGap,
+            input.isReadyForMoreMediaData
+        else { lock.unlock(); return }
+
+        // Advance the presentation time by the gap; the pixels are unchanged.
+        let step = CMTime(seconds: Self.idleGap, preferredTimescale: 600)
+        var timing = CMSampleTimingInfo(
+            duration: step,
+            presentationTimeStamp: frame.presentationTimeStamp + step,
+            decodeTimeStamp: .invalid
+        )
+        var copy: CMSampleBuffer?
+        let status = CMSampleBufferCreateCopyWithNewTiming(
+            allocator: kCFAllocatorDefault,
+            sampleBuffer: frame,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleBufferOut: &copy
+        )
+        guard status == noErr, let copy else { lock.unlock(); return }
+        lastFrame = copy
+        lastAppendHostTime = CACurrentMediaTime()
+        lock.unlock()
+
+        input.append(copy)
     }
 }
 
