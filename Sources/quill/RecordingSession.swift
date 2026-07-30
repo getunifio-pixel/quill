@@ -10,6 +10,7 @@ final class RecordingSession {
 
     private let mic = MicRecorder()
     private let system = SystemAudioRecorder()
+    private let screen = ScreenRecorder()
 
     private static let folderFormat: DateFormatter = {
         let f = DateFormatter()
@@ -32,8 +33,12 @@ final class RecordingSession {
         dir = candidate
     }
 
-    /// Start both tracks. If the mic fails after the system tap started, the
+    /// Start every track. If the mic fails after the system tap started, the
     /// tap is torn down so we never run half a session silently.
+    ///
+    /// Screen capture is deliberately not part of that contract: a meeting
+    /// with no video is still a usable meeting, one with no audio isn't. A
+    /// screen failure is logged and the session continues.
     func start() throws {
         try system.start(writingTo: dir.appendingPathComponent("system.caf"))
         do {
@@ -42,12 +47,19 @@ final class RecordingSession {
             system.stop()
             throw error
         }
+
+        // Returns immediately; the screen track sets itself up in the
+        // background and logs if it can't.
+        if Config.screenEnabled() {
+            screen.start(writingTo: dir.appendingPathComponent("screen.mp4"))
+        }
     }
 
-    /// Stop both tracks and write meta.json.
+    /// Stop every track and write meta.json.
     func stop() {
         mic.stop()
         system.stop()
+        screen.stop()
 
         let ended = Date()
         let iso = ISO8601DateFormatter()
@@ -56,17 +68,27 @@ final class RecordingSession {
         // lags the earliest so transcript timestamps share one clock.
         let micStart = mic.firstBufferAt ?? startedAt
         let systemStart = system.firstBufferAt ?? startedAt
-        let earliest = min(micStart, systemStart)
+        // Only a track that actually captured something belongs in meta —
+        // a screen entry with no file behind it would strand every reader.
+        let screenStart = screen.firstBufferAt
+        let earliest = min(micStart, systemStart, screenStart ?? .distantFuture)
+
+        var files = ["mic": "mic.caf", "system": "system.caf"]
+        var offsets = [
+            "mic": Int(micStart.timeIntervalSince(earliest) * 1000),
+            "system": Int(systemStart.timeIntervalSince(earliest) * 1000),
+        ]
+        if let screenStart {
+            files["screen"] = "screen.mp4"
+            offsets["screen"] = Int(screenStart.timeIntervalSince(earliest) * 1000)
+        }
 
         let meta: [String: Any] = [
             "started": iso.string(from: startedAt),
             "ended": iso.string(from: ended),
             "duration_seconds": Int(ended.timeIntervalSince(startedAt)),
-            "files": ["mic": "mic.caf", "system": "system.caf"],
-            "start_offset_ms": [
-                "mic": Int(micStart.timeIntervalSince(earliest) * 1000),
-                "system": Int(systemStart.timeIntervalSince(earliest) * 1000),
-            ],
+            "files": files,
+            "start_offset_ms": offsets,
         ]
         if let data = try? JSONSerialization.data(
             withJSONObject: meta,

@@ -4,60 +4,81 @@ import AppKit
 /// a glance and provides the only persistent control surface for the daemon
 /// (since we run as `.accessory` — no dock icon, no main window).
 @MainActor
-final class MenuBarController {
+final class MenuBarController: NSObject, NSMenuDelegate {
     private let statusItem: NSStatusItem
+    private let menu: NSMenu
     private let stateLabel: NSMenuItem
     private let transcriptionLabel: NSMenuItem
     private let toggleItem: NSMenuItem
+    private let recentHeader: NSMenuItem
+    private let recentEnd: NSMenuItem
 
     var onToggle: (() -> Void)?
     var onOpenFolder: (() -> Void)?
     var onQuit: (() -> Void)?
 
-    init() {
+    /// Supplies recent session folders, newest first. Called every time the
+    /// menu opens, so a meeting that finished a moment ago is already there.
+    var recentSessions: (() -> [URL])?
+    var onOpenSession: ((URL) -> Void)?
+
+    /// How many past meetings to list. Long enough to cover "the one from this
+    /// morning", short enough that the menu stays a menu.
+    private static let recentLimit = 8
+
+    override init() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 
-        let menu = NSMenu()
+        menu = NSMenu()
         menu.autoenablesItems = false
 
         stateLabel = NSMenuItem(title: "idle", action: nil, keyEquivalent: "")
         stateLabel.isEnabled = false
-        menu.addItem(stateLabel)
 
         transcriptionLabel = NSMenuItem(title: "", action: nil, keyEquivalent: "")
         transcriptionLabel.isEnabled = false
         transcriptionLabel.isHidden = true
-        menu.addItem(transcriptionLabel)
-
-        menu.addItem(.separator())
 
         toggleItem = NSMenuItem(
             title: "Start recording",
             action: #selector(toggleClicked),
             keyEquivalent: "r"
         )
-        menu.addItem(toggleItem)
+
+        recentHeader = NSMenuItem(title: "Recent meetings", action: nil, keyEquivalent: "")
+        recentHeader.isEnabled = false
+        // Marks the end of the dynamic run; everything between the header and
+        // this separator is rebuilt each time the menu opens.
+        recentEnd = NSMenuItem.separator()
+
+        super.init()
 
         let openFolder = NSMenuItem(
             title: "Open recordings folder",
             action: #selector(openFolderClicked),
             keyEquivalent: "o"
         )
-        menu.addItem(openFolder)
-
-        menu.addItem(.separator())
-
         let quit = NSMenuItem(
             title: "Quit quill",
             action: #selector(quitClicked),
             keyEquivalent: "q"
         )
+
+        menu.addItem(stateLabel)
+        menu.addItem(transcriptionLabel)
+        menu.addItem(.separator())
+        menu.addItem(toggleItem)
+        menu.addItem(openFolder)
+        menu.addItem(.separator())
+        menu.addItem(recentHeader)
+        menu.addItem(recentEnd)
         menu.addItem(quit)
 
         for item in [toggleItem, openFolder, quit] {
             item.target = self
         }
 
+        menu.delegate = self
         statusItem.menu = menu
 
         if let button = statusItem.button {
@@ -86,6 +107,59 @@ final class MenuBarController {
         transcriptionLabel.isHidden = text == nil
     }
 
+    // MARK: - Recent meetings
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        rebuildRecents()
+    }
+
+    private func rebuildRecents() {
+        let start = menu.index(of: recentHeader) + 1
+        while menu.index(of: recentEnd) > start {
+            menu.removeItem(at: start)
+        }
+
+        let sessions = Array((recentSessions?() ?? []).prefix(Self.recentLimit))
+        guard !sessions.isEmpty else {
+            let empty = NSMenuItem(title: "  no meetings yet", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.insertItem(empty, at: start)
+            return
+        }
+
+        for (offset, dir) in sessions.enumerated() {
+            let item = NSMenuItem(
+                title: Self.label(for: dir),
+                action: #selector(recentClicked(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = dir
+            menu.insertItem(item, at: start + offset)
+        }
+    }
+
+    /// Session folders are named yyyy.MM.dd-HHmm. Render that as something a
+    /// human recognizes; fall back to the raw name if it doesn't parse.
+    private static func label(for dir: URL) -> String {
+        let name = dir.lastPathComponent
+        guard let date = folderParser.date(from: name) else { return name }
+        return displayFormat.string(from: date)
+    }
+
+    private static let folderParser: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy.MM.dd-HHmm"
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f
+    }()
+
+    private static let displayFormat: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "EEE MMM d, h:mm a"
+        return f
+    }()
+
     // Inlined Lucide feather SVG. Keeping it in source means the executable
     // has no separate resource bundle to install alongside it — true
     // single-binary.
@@ -111,4 +185,9 @@ final class MenuBarController {
     @objc private func toggleClicked() { onToggle?() }
     @objc private func openFolderClicked() { onOpenFolder?() }
     @objc private func quitClicked() { onQuit?() }
+
+    @objc private func recentClicked(_ sender: NSMenuItem) {
+        guard let dir = sender.representedObject as? URL else { return }
+        onOpenSession?(dir)
+    }
 }

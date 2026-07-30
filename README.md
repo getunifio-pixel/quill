@@ -38,10 +38,50 @@ Each session lands in `~/Recordings/<yyyy.MM.dd-HHmm>/`:
 |---|---|
 | `mic.caf` | your side (default input device, AAC) |
 | `system.caf` | everything the Mac played — the other side of the call (AAC) |
+| `screen.mp4` | the screen, HEVC (see [Screen recording](#screen-recording)) |
 | `meta.json` | start/end timestamps, duration, per-track start offsets |
 | `transcript.json` | canonical transcript — engine provenance + timed, speaker-tagged segments |
 | `transcript.md` | the same transcript rendered for reading |
+| `summary.md` | summary, decisions, action items (see [Summaries](#summaries)) |
 | `transcribe.log` | transcription progress/errors for this session |
+
+When a session finishes, its notes open on screen automatically, and the last
+few meetings are listed in the menu so you never have to go looking in Finder.
+Set `open_when_ready: false` to keep the notes on disk and quiet.
+
+## Screen recording
+
+The screen is captured as a third track via ScreenCaptureKit, alongside the two
+audio tracks. Meeting screens are nearly static, so it records at ~5fps and half
+resolution and lets HEVC do the rest — about **300 MB/hour**, with slide text
+still legible, instead of the ~2 GB/hour a naive full-rate Retina capture costs.
+
+The writer is fragmented, so an interrupted session still leaves a playable
+file — the same crash-safety property CAF gives the audio. Screen capture is
+best-effort: if it fails, the meeting keeps recording audio, because a meeting
+with no video is still usable and one with no audio isn't.
+
+## Summaries
+
+After transcription, the transcript is sent to the Claude API and written back
+as `summary.md` — a short summary, the decisions that were actually settled,
+action items with owners, and anything left open.
+
+**This is the only part of quill that leaves the machine.** It is strictly
+opt-in: with no API key configured, nothing is sent anywhere and a session ends
+up exactly as it would without this feature. Recording and transcription stay
+fully local either way. Failures never fail a session — the transcript is the
+part you can't reconstruct, so a network error is logged and the session stands
+on its transcript alone.
+
+The key is read from `ANTHROPIC_API_KEY`, then the Keychain, then the config
+file. Prefer the Keychain: quill usually runs as a LaunchAgent, which inherits
+none of your shell's environment, so an exported variable that works in
+Terminal is invisible to the daemon.
+
+```sh
+security add-generic-password -a "$USER" -s quill-anthropic -w
+```
 
 Two tracks on purpose: speech models do better on clean single-source audio,
 and mic-vs-system is free two-party diarization — `me` vs `them` with no
@@ -76,6 +116,9 @@ Optional, at `~/.config/quill/config.json`:
 {
   "recordings_dir": "~/Recordings",
   "transcription": { "enabled": true, "engine": "parakeet" },
+  "screen": { "enabled": true, "fps": 5, "height": 832, "bitrate": 800000 },
+  "summary": { "enabled": true, "model": "claude-opus-5" },
+  "open_when_ready": true,
   "on_stop": "my-hook"
 }
 ```
@@ -83,6 +126,11 @@ Optional, at `~/.config/quill/config.json`:
 - `recordings_dir` — where sessions land. Resolution order: `--out` flag >
   config > `~/Recordings`.
 - `transcription.enabled` — set `false` to just record.
+- `screen` — the video track. `enabled: false` records audio only; `fps`,
+  `height`, and `bitrate` trade file size against fidelity.
+- `summary` — the Claude pass. `enabled: false` skips it; so does having no API
+  key, which is the default state.
+- `open_when_ready` — set `false` to stop finished notes opening on screen.
 - `mic_voice_processing` — Apple's echo cancellation on the mic (default off).
   Set `true` when recording meetings through the speakers, so playback doesn't
   bleed into the mic track and get transcribed twice as "me". The trade: while
@@ -99,10 +147,23 @@ Optional, at `~/.config/quill/config.json`:
 ```sh
 quill                        # run the menu-bar daemon (^C to quit)
 quill run --out <dir>        # custom recordings root (default ~/Recordings)
+quill start                  # tell the running daemon to start recording
+quill stop                   # ...and to stop
+quill status                 # is it recording? (JSON)
+quill record --seconds 30    # headless one-shot capture, no menu bar
+quill summarize <session>    # re-run the summary over a transcribed session
 quill doctor                 # check permissions, recordings folder, models
 quill install --launch-at-login
 quill install --uninstall
 ```
+
+`start` / `stop` / `status` exist so something other than a human clicking the
+feather can drive a recording — a voice assistant, a calendar trigger, a
+script. They signal the running daemon (which publishes its state to
+`~/.config/quill/state.json`) rather than opening a port, and they're
+idempotent: asking to start while already recording does nothing, so a caller
+that can't see the menu bar can't stop a meeting by asking to start one. Every
+start records what triggered it — `menu` or `signal` — in the log.
 
 ## Stack
 

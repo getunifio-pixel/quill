@@ -5,6 +5,8 @@ import Foundation
 ///     {
 ///       "recordings_dir": "~/Recordings",
 ///       "transcription": { "enabled": true, "engine": "parakeet" },
+///       "screen": { "enabled": true, "fps": 5, "height": 832, "bitrate": 800000 },
+///       "summary": { "enabled": true, "model": "claude-opus-5" },
 ///       "mic_voice_processing": true,
 ///       "on_stop": "my-hook"
 ///     }
@@ -46,6 +48,63 @@ enum Config {
 
     private static func transcription() -> [String: Any]? {
         load()?["transcription"] as? [String: Any]
+    }
+
+    /// Whether the screen is recorded alongside the two audio tracks. Default
+    /// on. Screen capture is best-effort — a failure here never aborts the
+    /// audio, which is the part of a meeting you can't reconstruct.
+    static func screenEnabled() -> Bool {
+        screen()?["enabled"] as? Bool ?? true
+    }
+
+    /// Capture frame rate. Meeting screens barely move, so 5fps keeps slide
+    /// transitions legible for a fraction of the bitrate of real-time video.
+    static func screenFPS() -> Int {
+        screen()?["fps"] as? Int ?? 5
+    }
+
+    /// Target capture height in pixels; width follows the display's aspect
+    /// ratio. 832 halves a 1664-tall Retina display — still sharp enough to
+    /// read slide text, a quarter of the pixels to encode.
+    static func screenHeight() -> Int {
+        screen()?["height"] as? Int ?? 832
+    }
+
+    /// Average HEVC bitrate. 800 kbps on mostly-static meeting content works
+    /// out to roughly 360 MB/hour.
+    static func screenBitrate() -> Int {
+        screen()?["bitrate"] as? Int ?? 800_000
+    }
+
+    private static func screen() -> [String: Any]? {
+        load()?["screen"] as? [String: Any]
+    }
+
+    /// Whether finished transcripts are summarized via the Claude API. Default
+    /// on, but summarization is gated on an API key existing at all — without
+    /// one this does nothing and no transcript leaves the machine.
+    static func summaryEnabled() -> Bool {
+        summary()?["enabled"] as? Bool ?? true
+    }
+
+    static func summaryModel() -> String {
+        summary()?["model"] as? String ?? "claude-opus-5"
+    }
+
+    /// Last-resort API key source. Prefer the Keychain — a key here sits in
+    /// plaintext in a file every process you run can read.
+    static func summaryAPIKey() -> String? {
+        summary()?["api_key"] as? String
+    }
+
+    private static func summary() -> [String: Any]? {
+        load()?["summary"] as? [String: Any]
+    }
+
+    /// Whether a finished session's notes open on screen automatically. Default
+    /// on — a transcript nobody can find is a transcript nobody reads.
+    static func openWhenReady() -> Bool {
+        load()?["open_when_ready"] as? Bool ?? true
     }
 
     /// Apple voice processing (acoustic echo cancellation) on the mic, so
