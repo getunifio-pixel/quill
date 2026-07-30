@@ -49,6 +49,34 @@ When a session finishes, its notes open on screen automatically, and the last
 few meetings are listed in the menu so you never have to go looking in Finder.
 Set `open_when_ready: false` to keep the notes on disk and quiet.
 
+## Rebuilding
+
+Use `scripts/rebuild.sh`, not a bare `swift build`.
+
+Swift ad-hoc signs the binary it produces, and macOS pins a permission grant to
+an ad-hoc binary's exact bytes (`designated => cdhash H"…"`). Every rebuild is
+therefore a different program as far as TCC is concerned, the Screen Recording
+grant is discarded, and you are asked for permission again — every time,
+forever. Swift doesn't even build byte-identically from unchanged source, so
+this bites without any code change at all.
+
+The script re-signs with a stable self-signed certificate, which changes the
+requirement to `identifier "com.digimata.quill" and certificate leaf = H"…"` —
+the same string across every build. Grant the permission once and it sticks.
+The certificate is untrusted, and that's fine: nothing here needs it trusted,
+only unchanging.
+
+```sh
+./scripts/rebuild.sh     # build → sign → restart the daemon
+quill doctor             # is screen recording actually granted?
+quill grant-screen       # ask for it, or explain why it can't be asked
+```
+
+**Don't `sudo cp` the binary into `/usr/local/bin` while it's running** — that
+rewrites pages under a live process and leaves a signature that doesn't match
+its own contents, and macOS then SIGKILLs it at launch (`Invalid Page`). Point
+the LaunchAgent at the build product instead.
+
 ## Screen recording
 
 The screen is captured as a third track via ScreenCaptureKit, alongside the two
